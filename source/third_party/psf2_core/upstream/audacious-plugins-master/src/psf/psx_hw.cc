@@ -1826,7 +1826,8 @@ void psx_bios_hle(uint32_t pc)
 							#if DEBUG_HLE_BIOS
 							printf("event not active\n");
 							#endif
-							return;
+							// Ignored events must still return through the common PC = RA path.
+							break;
 						}
 
 						// if interrupt mode, do the call
@@ -3745,4 +3746,4 @@ int psx_iop_call(uint32_t pc, uint32_t callnum)
 
 	return ps2_iop_call_should_advance(calling_thread);
 }
-/* Modified by brr890 for PSF SPU Player through 2026-11-14. */
+/* Modified by brr890 for PSF SPU Player through 2026-11-15. */

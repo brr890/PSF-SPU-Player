@@ -66,6 +66,7 @@
 #define PLAYER_TRACK_SWITCH_FADE_FRAMES 256u
 #define VOICE_DISPLAY_HOLD_SAMPLES ((PLAYER_SAMPLE_RATE * 100u) / 1000u)
 #define TIMBRE_SOLO_MAX_KEYS 64u
+#define TRACK_NAME_MAX_CHARS 80u
 #define TIMBRE_SOLO_LOOKUP_SIZE 128u
 #define TIMBRE_GROUP_MAX_SAMPLE_GAP 0x0800u
 #define TIMBRE_PS2_GROUP_MAX_SAMPLE_GAP 0x0200u
@@ -142,6 +143,7 @@
 #define IDM_THEME_LIGHT 1085
 #define IDM_THEME_DARK 1086
 #define IDM_TIMBRE_SCAN 1087
+#define IDM_TRACK_SCAN 1088
 #define IDM_OPEN_FOLDER 1090
 #define IDM_PLAYLIST_SHOW 1091
 #define IDM_PLAYLIST_LOAD 1092
@@ -177,6 +179,10 @@
 #define TIMBRE_LIST_MAX_ITEMS 256
 #define TIMBRE_LIST_GROUP_ROW 0xffffu
 #define TIMBRE_LIST_MAX_ROWS (TIMBRE_LIST_MAX_ITEMS * (TIMBRE_SOLO_MAX_KEYS + 1u))
+#define IDC_TRACK_LIST 3401
+#define IDC_TRACK_RESET 3402
+#define IDC_TRACK_TOPMOST 3403
+#define IDC_TRACK_HIDE 3404
 #define IDC_PREVIEW_AR 3301
 #define IDC_PREVIEW_DR 3302
 #define IDC_PREVIEW_SL 3303
@@ -362,6 +368,7 @@ typedef struct Psf1TuningEntry {
 typedef struct AudioDisplaySnapshot {
     Spu2LogLiveState live;
     Psf1AkaoPlaybackState akao;
+    Psf1TrackScanState tracks;
     uint8_t key_on_events[2][24];
     uint8_t release_events[2][24];
     uint64_t voice_display_hold_until[2][24];
@@ -489,6 +496,25 @@ typedef struct PlayerState {
     int psf1_display_mode;
     int psf2_display_mode;
     int timbre_scan_enabled;
+    int track_scan_enabled;
+    int track_topmost;
+    uint32_t track_selection;
+    Psf1TrackScanState tracks;
+    HWND track_hwnd;
+    HWND track_listbox;
+    WNDPROC track_listbox_proc;
+    HWND track_name_edit;
+    WNDPROC track_name_edit_proc;
+    unsigned track_name_edit_track;
+    int track_name_ime_composing;
+    wchar_t track_names[32][TRACK_NAME_MAX_CHARS + 1u];
+    uint32_t track_list_used;
+    int track_list_driver;
+    int track_drag_active;
+    int track_drag_anchor;
+    int track_drag_last;
+    int track_drag_value;
+    uint8_t track_drag_base[32];
     int stream_audio_mode;
     int frame_advance;
     int frame_live_valid;
@@ -706,6 +732,9 @@ static void show_playlist_window(HWND hwnd, PlayerState *state);
 static void playlist_play_index(HWND hwnd, PlayerState *state, int index);
 static void playlist_process_pending_play(HWND hwnd, PlayerState *state);
 static void show_timbre_window(HWND hwnd, PlayerState *state);
+static void show_track_window(PlayerState *state);
+static void refresh_track_window(PlayerState *state);
+static void set_track_scan_mode(PlayerState *state, int enabled);
 static void timbre_refresh_listbox(PlayerState *state);
 static void show_preview_keyboard(PlayerState *state, unsigned group, int sample);
 static void preview_stop_all_locked(PlayerState *state);
@@ -2235,6 +2264,8 @@ static void load_display_settings(PlayerState *state)
     state->theme_lr_custom_color[1] = read_profile_color(path, "DarkTheme", "LrCustomColor", state->lr_custom_color);
     state->playback_only = GetPrivateProfileIntA("Display", "PlaybackOnly", state->playback_only, path) ? 1 : 0;
     state->timbre_scan_enabled = GetPrivateProfileIntA("Display", "TimbreScan", state->timbre_scan_enabled, path) ? 1 : 0;
+    state->track_scan_enabled = GetPrivateProfileIntA("Display", "TrackScan", 0, path) ? 1 : 0;
+    state->track_topmost = GetPrivateProfileIntA("TrackWindow", "Topmost", 0, path) ? 1 : 0;
     state->timbre_topmost = GetPrivateProfileIntA("TimbreWindow", "Topmost", state->timbre_topmost, path) ? 1 : 0;
     state->theme_mode = normalize_theme_mode(GetPrivateProfileIntA("Display", "Theme", state->theme_mode, path));
     sync_active_gauge_colors_from_theme(state);
@@ -2283,6 +2314,8 @@ static void save_display_settings(const PlayerState *state)
     write_profile_color(path, "DarkTheme", "LrCustomColor", state->theme_lr_custom_color[1]);
     write_profile_int(path, "Display", "PlaybackOnly", state->playback_only ? 1 : 0);
     write_profile_int(path, "Display", "TimbreScan", state->timbre_scan_enabled ? 1 : 0);
+    write_profile_int(path, "Display", "TrackScan", state->track_scan_enabled ? 1 : 0);
+    write_profile_int(path, "TrackWindow", "Topmost", state->track_topmost ? 1 : 0);
     write_profile_int(path, "TimbreWindow", "Topmost", state->timbre_topmost ? 1 : 0);
     write_profile_int(path, "Display", "Theme", normalize_theme_mode(state->theme_mode));
     write_profile_int(path, "Display", "PerformanceProfile", state->performance_profile);
@@ -2650,6 +2683,9 @@ static void apply_window_theme(HWND hwnd, PlayerState *state)
     if (hwnd != NULL && state != NULL && state->timbre_hwnd != NULL) {
         apply_window_dark_title(state->timbre_hwnd, state);
     }
+    if (state != NULL && state->track_hwnd != NULL) {
+        apply_window_dark_title(state->track_hwnd, state);
+    }
     if (hwnd != NULL && state != NULL && state->preview_hwnd != NULL) {
         apply_window_dark_title(state->preview_hwnd, state);
     }
@@ -2681,6 +2717,8 @@ static int is_dark_owner_draw_button_id(unsigned id)
         id == IDC_PLAYLIST_APPEND ||
         id == IDC_TIMBRE_CLEAR ||
         id == IDC_TIMBRE_HIDE ||
+        id == IDC_TRACK_RESET ||
+        id == IDC_TRACK_HIDE ||
         id == IDC_FONT_OK ||
         id == IDC_FONT_APPLY ||
         id == IDC_FONT_CANCEL ||
@@ -3252,6 +3290,11 @@ static void update_settings_menu_check(HWND hwnd, const PlayerState *state)
         MF_BYCOMMAND | (state->timbre_scan_enabled ? MF_CHECKED : MF_UNCHECKED));
     EnableMenuItem(menu, IDM_TIMBRE_SCAN,
         MF_BYCOMMAND | (state->stream_audio_mode ? MF_GRAYED : MF_ENABLED));
+    CheckMenuItem(menu, IDM_TRACK_SCAN,
+        MF_BYCOMMAND | (state->track_scan_enabled ? MF_CHECKED : MF_UNCHECKED));
+    EnableMenuItem(menu, IDM_TRACK_SCAN,
+        MF_BYCOMMAND | (state->psf_version == 0x01u && !state->stream_audio_mode &&
+            !is_spu_log_path(state->input_path) ? MF_ENABLED : MF_GRAYED));
     CheckMenuItem(keyboard_menu, IDM_KEYBOARD_VALUES,
         MF_BYCOMMAND | (display_mode_for_version(state, state->psf_version) ==
             PSF1_DISPLAY_VALUES ? MF_CHECKED : MF_UNCHECKED));
@@ -3430,6 +3473,9 @@ static void set_theme_mode(HWND hwnd, PlayerState *state, int mode)
     }
     if (state->timbre_hwnd != NULL) {
         RedrawWindow(state->timbre_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+    if (state->track_hwnd != NULL) {
+        RedrawWindow(state->track_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
     if (state->preview_hwnd != NULL) {
         RedrawWindow(state->preview_hwnd, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
@@ -5723,6 +5769,9 @@ static void set_timbre_scan_mode(HWND hwnd, PlayerState *state, int enabled)
     if (enabled && state->stream_audio_mode) {
         return;
     }
+    if (!enabled && state->timbre_listbox != NULL) {
+        SendMessageA(state->timbre_listbox, WM_CANCELMODE, 0, 0);
+    }
     lock_state(state);
     enabled = enabled ? 1 : 0;
     state->timbre_scan_enabled = enabled;
@@ -5740,6 +5789,10 @@ static void set_timbre_scan_mode(HWND hwnd, PlayerState *state, int enabled)
         show_timbre_window(hwnd, state);
     }
     timbre_refresh_listbox(state);
+    if (!enabled && state->timbre_hwnd != NULL) {
+        save_timbre_window_bounds(state->timbre_hwnd);
+        ShowWindow(state->timbre_hwnd, SW_HIDE);
+    }
     set_status(state, enabled ? "Samples Scan on" : "Samples Scan off");
     InvalidateRect(hwnd, NULL, FALSE);
 }
@@ -6294,6 +6347,9 @@ static void apply_font_dialog_selection(HWND hwnd, FontDialogState *dialog)
         hwnd, dialog, dialog->player->ui_font_face);
     if (dialog->player->playlist_hwnd != NULL) {
         apply_ui_font_to_window(dialog->player->playlist_hwnd, dialog->player->ui_font);
+    }
+    if (dialog->player->track_hwnd != NULL) {
+        apply_ui_font_to_window(dialog->player->track_hwnd, dialog->player->ui_font);
     }
 }
 
@@ -8384,7 +8440,8 @@ static double psf1_tempo_bpm(
 {
     const double divisor = early_format ? 214.998204082 : 218.453333333;
 
-    if (driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ) {
+    if (driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ ||
+        driver_type == PSF1_MUSIC_DRIVER_HEARTBEAT_SEQQ) {
         return sequence_tempo != 0u ? 60000000.0 / (double)sequence_tempo : 0.0;
     }
     return (double)sequence_tempo / divisor;
@@ -8398,7 +8455,8 @@ static int psf1_music_header_state_supported(
     }
     return state->driver_type == PSF1_MUSIC_DRIVER_AKAO_EARLY ||
         state->driver_type == PSF1_MUSIC_DRIVER_AKAO_LATE ||
-        state->driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ;
+        state->driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ ||
+        state->driver_type == PSF1_MUSIC_DRIVER_HEARTBEAT_SEQQ;
 }
 
 static uint32_t effective_voice_flags(
@@ -12018,6 +12076,7 @@ static void capture_audio_display_snapshot(
         state->seek_akao_hold_valid = 0;
     }
     state->akao = akao;
+    psf1_track_scan_get_state(&state->tracks);
     if (psf1_music_header_state_supported(&akao)) {
         for (queued_index = 0; queued_index < PLAYER_AUDIO_BUFFERS; ++queued_index) {
             if (state->audio_display_snapshots[queued_index].valid &&
@@ -12028,6 +12087,7 @@ static void capture_audio_display_snapshot(
     }
     snapshot->live = state->live;
     snapshot->akao = akao;
+    snapshot->tracks = state->tracks;
     memcpy(snapshot->key_on_events,
         state->key_on_event_buffers,
         sizeof(snapshot->key_on_events));
@@ -14453,6 +14513,12 @@ static DWORD WINAPI playback_thread_proc(void *user)
         }
 
         if (get_paused(state)) {
+            if (state->psf_version == 0x01u && state->core != NULL) {
+                psf1_track_scan_poll(spu2log_audacious_get_sample_pos(), 0);
+                lock_state(state);
+                psf1_track_scan_get_state(&state->tracks);
+                unlock_state(state);
+            }
             Sleep(10);
             continue;
         }
@@ -15398,6 +15464,8 @@ static void timbre_refresh_listbox(PlayerState *state)
     LRESULT top_index;
     LRESULT caret_index;
     LRESULT caret_data = LB_ERR;
+    LRESULT anchor_index;
+    LRESULT anchor_data = LB_ERR;
 
     if (state == NULL || state->timbre_listbox == NULL) {
         return;
@@ -15408,6 +15476,10 @@ static void timbre_refresh_listbox(PlayerState *state)
     caret_index = SendMessageA(state->timbre_listbox, LB_GETCARETINDEX, 0, 0);
     if (caret_index != LB_ERR) {
         caret_data = SendMessageA(state->timbre_listbox, LB_GETITEMDATA, (WPARAM)caret_index, 0);
+    }
+    anchor_index = SendMessageA(state->timbre_listbox, LB_GETANCHORINDEX, 0, 0);
+    if (anchor_index != LB_ERR) {
+        anchor_data = SendMessageA(state->timbre_listbox, LB_GETITEMDATA, (WPARAM)anchor_index, 0);
     }
     SendMessageA(state->timbre_listbox, WM_SETREDRAW, FALSE, 0);
     SendMessageA(state->timbre_listbox, LB_RESETCONTENT, 0, 0);
@@ -15481,16 +15553,22 @@ static void timbre_refresh_listbox(PlayerState *state)
     if (top_index >= 0) {
         SendMessageA(state->timbre_listbox, LB_SETTOPINDEX, (WPARAM)top_index, 0);
     }
-    if (caret_data != LB_ERR) {
+    if (caret_data != LB_ERR || anchor_data != LB_ERR) {
         LRESULT row_count = SendMessageA(state->timbre_listbox, LB_GETCOUNT, 0, 0);
         LRESULT row;
+        LRESULT anchor_row = LB_ERR;
 
         for (row = 0; row < row_count; ++row) {
-            if (SendMessageA(state->timbre_listbox, LB_GETITEMDATA, (WPARAM)row, 0) == caret_data) {
+            LRESULT item_data = SendMessageA(state->timbre_listbox, LB_GETITEMDATA, (WPARAM)row, 0);
+            if (caret_data != LB_ERR && item_data == caret_data) {
                 SendMessageA(state->timbre_listbox, LB_SETCARETINDEX, (WPARAM)row, FALSE);
-                break;
             }
+            if (anchor_data != LB_ERR && (item_data == anchor_data ||
+                (anchor_row == LB_ERR && LOWORD((DWORD_PTR)item_data) == TIMBRE_LIST_GROUP_ROW &&
+                 HIWORD((DWORD_PTR)item_data) == HIWORD((DWORD_PTR)anchor_data)))) anchor_row = row;
         }
+        if (anchor_row != LB_ERR)
+            SendMessageA(state->timbre_listbox, LB_SETANCHORINDEX, (WPARAM)anchor_row, 0);
     }
     SendMessageA(state->timbre_listbox, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(state->timbre_listbox, NULL, TRUE);
@@ -16348,22 +16426,25 @@ static int timbre_find_group_row(HWND listbox, unsigned group)
     return -1;
 }
 
-static void timbre_set_visible_group_selection(HWND listbox, unsigned group, int selected)
+static void timbre_apply_drag_selection(PlayerState *state, int row)
 {
-    int row;
-    int count;
+    HWND listbox = state->timbre_listbox;
+    int first = state->timbre_drag_anchor_row < row ? state->timbre_drag_anchor_row : row;
+    int last = state->timbre_drag_anchor_row > row ? state->timbre_drag_anchor_row : row;
+    int group_in_range = 0;
+    int i;
 
-    if (listbox == NULL) {
-        return;
+    for (i = 0; i < state->timbre_drag_row_count; ++i) {
+        LRESULT item_data = SendMessageA(listbox, LB_GETITEMDATA, (WPARAM)i, 0);
+        int in_range = i >= first && i <= last;
+        int selected;
+        if (LOWORD((DWORD_PTR)item_data) == TIMBRE_LIST_GROUP_ROW) group_in_range = in_range;
+        selected = in_range || group_in_range ? state->timbre_drag_select_value :
+            state->timbre_drag_base_selection[i] != 0;
+        if ((SendMessageA(listbox, LB_GETSEL, (WPARAM)i, 0) > 0) != selected)
+            SendMessageA(listbox, LB_SETSEL, selected, (LPARAM)i);
     }
-    count = (int)SendMessageA(listbox, LB_GETCOUNT, 0, 0);
-    for (row = 0; row < count; ++row) {
-        LRESULT item_data = SendMessageA(listbox, LB_GETITEMDATA, (WPARAM)row, 0);
-
-        if (item_data != LB_ERR && HIWORD((DWORD_PTR)item_data) == group) {
-            SendMessageA(listbox, LB_SETSEL, selected ? TRUE : FALSE, (LPARAM)row);
-        }
-    }
+    SendMessageA(listbox, LB_SETANCHORINDEX, (WPARAM)state->timbre_drag_anchor_row, 0);
 }
 
 static int timbre_set_caret_group_expanded(PlayerState *state, int expanded)
@@ -16470,7 +16551,9 @@ static LRESULT CALLBACK timbre_listbox_wnd_proc(HWND hwnd, UINT msg, WPARAM wpar
                 }
             }
             {
-                int additive = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                int additive = (wparam & MK_CONTROL) != 0;
+                int range = (wparam & MK_SHIFT) != 0;
+                int anchor = (int)SendMessageA(hwnd, LB_GETANCHORINDEX, 0, 0);
                 int selected = SendMessageA(hwnd, LB_GETSEL, (WPARAM)row, 0) > 0;
                 int item_count = (int)SendMessageA(hwnd, LB_GETCOUNT, 0, 0);
                 int i;
@@ -16481,6 +16564,7 @@ static LRESULT CALLBACK timbre_listbox_wnd_proc(HWND hwnd, UINT msg, WPARAM wpar
                 if ((unsigned)item_count > TIMBRE_LIST_MAX_ROWS) {
                     item_count = (int)TIMBRE_LIST_MAX_ROWS;
                 }
+                if (!range || anchor < 0 || anchor >= item_count) anchor = row;
                 ZeroMemory(state->timbre_drag_base_selection,
                     sizeof(state->timbre_drag_base_selection));
                 if (additive) {
@@ -16491,23 +16575,12 @@ static LRESULT CALLBACK timbre_listbox_wnd_proc(HWND hwnd, UINT msg, WPARAM wpar
                 }
 
                 state->timbre_drag_active = 1;
-                state->timbre_drag_anchor_row = row;
+                state->timbre_drag_anchor_row = anchor;
                 state->timbre_drag_last_caret = row;
                 state->timbre_drag_row_count = item_count;
-                state->timbre_drag_select_value = additive && selected ? 0 : 1;
-                if (!additive) {
-                    SendMessageA(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
-                }
-                SendMessageA(hwnd,
-                    LB_SETSEL,
-                    state->timbre_drag_select_value ? TRUE : FALSE,
-                    (LPARAM)row);
-                if (sample == TIMBRE_LIST_GROUP_ROW) {
-                    timbre_set_visible_group_selection(
-                        hwnd,
-                        group,
-                        state->timbre_drag_select_value);
-                }
+                state->timbre_drag_select_value = !range && additive && selected ? 0 : 1;
+                timbre_apply_drag_selection(state, row);
+                SendMessageA(hwnd, LB_SETANCHORINDEX, (WPARAM)anchor, 0);
                 SendMessageA(hwnd, LB_SETCARETINDEX, (WPARAM)row, FALSE);
                 SetCapture(hwnd);
                 sync_timbre_solo_from_listbox(
@@ -16536,36 +16609,7 @@ static LRESULT CALLBACK timbre_listbox_wnd_proc(HWND hwnd, UINT msg, WPARAM wpar
             row = state->timbre_drag_row_count - 1;
         }
         if (row >= 0 && row != state->timbre_drag_last_caret) {
-            int first = state->timbre_drag_last_caret;
-            int last = row;
-            int range_first = state->timbre_drag_anchor_row;
-            int range_last = row;
-            int i;
-
-            if (first < 0) {
-                first = row;
-            }
-            if (first > last) {
-                int swap = first;
-                first = last;
-                last = swap;
-            }
-            if (range_first > range_last) {
-                int swap = range_first;
-                range_first = range_last;
-                range_last = swap;
-            }
-            for (i = first; i <= last; ++i) {
-                int selected = state->timbre_drag_base_selection[i] != 0;
-
-                if (i >= range_first && i <= range_last) {
-                    selected = state->timbre_drag_select_value;
-                }
-                SendMessageA(hwnd,
-                    LB_SETSEL,
-                    selected ? TRUE : FALSE,
-                    (LPARAM)i);
-            }
+            timbre_apply_drag_selection(state, row);
             state->timbre_drag_last_caret = row;
             SendMessageA(hwnd, LB_SETCARETINDEX, (WPARAM)row, FALSE);
             sync_timbre_solo_from_listbox(
@@ -16600,11 +16644,12 @@ static LRESULT CALLBACK timbre_listbox_wnd_proc(HWND hwnd, UINT msg, WPARAM wpar
         refresh_timbre_listbox_after_drag(state);
         return 0;
     }
-    if (msg == WM_CAPTURECHANGED && state != NULL) {
+    if ((msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) && state != NULL) {
         state->timbre_drag_active = 0;
         state->timbre_drag_anchor_row = -1;
         state->timbre_drag_last_caret = -1;
         state->timbre_drag_row_count = 0;
+        if (GetCapture() == hwnd) ReleaseCapture();
     }
     if (msg == WM_RBUTTONDOWN && state != NULL) {
         POINT point;
@@ -16824,6 +16869,462 @@ static void show_timbre_window(HWND hwnd, PlayerState *state)
         }
         apply_timbre_topmost(state->timbre_hwnd, state->timbre_topmost);
     }
+}
+
+static void save_track_window_bounds(HWND hwnd)
+{
+    char path[MAX_PATH];
+    RECT rect;
+    if (hwnd == NULL || IsIconic(hwnd) || !GetWindowRect(hwnd, &rect)) return;
+    get_player_ini_path(path, sizeof(path));
+    write_profile_int(path, "TrackWindow", "X", rect.left);
+    write_profile_int(path, "TrackWindow", "Y", rect.top);
+    write_profile_int(path, "TrackWindow", "Width", rect.right - rect.left);
+    write_profile_int(path, "TrackWindow", "Height", rect.bottom - rect.top);
+}
+
+static void apply_track_selection(PlayerState *state)
+{
+    uint32_t selected = 0;
+    int count;
+    int row;
+    if (state == NULL || state->track_listbox == NULL) return;
+    count = (int)SendMessageA(state->track_listbox, LB_GETCOUNT, 0, 0);
+    for (row = 0; row < count; ++row) {
+        LRESULT track = SendMessageA(state->track_listbox, LB_GETITEMDATA, (WPARAM)row, 0);
+        if (track >= 0 && track < 32 && SendMessageA(state->track_listbox, LB_GETSEL, (WPARAM)row, 0) > 0)
+            selected |= 1u << (unsigned)track;
+    }
+    lock_state(state);
+    state->track_selection = selected;
+    state->tracks.selected_tracks = selected;
+    state->display_render_source = 0;
+    state->paint_frame_initialized = 0;
+    unlock_state(state);
+    psf1_track_scan_configure(state->track_scan_enabled && state->psf_version == 0x01u &&
+        !state->stream_audio_mode && !is_spu_log_path(state->input_path), selected);
+    InvalidateRect(state->hwnd, NULL, FALSE);
+}
+
+static void reset_track_selection(PlayerState *state)
+{
+    if (state == NULL || state->track_listbox == NULL) return;
+    SendMessageA(state->track_listbox, LB_SETSEL, FALSE, (LPARAM)-1);
+    apply_track_selection(state);
+}
+
+static void refresh_track_window(PlayerState *state)
+{
+    Psf1TrackScanState tracks;
+    uint32_t selected;
+    unsigned track;
+    LRESULT anchor;
+    LRESULT anchor_track;
+    LRESULT anchor_row = LB_ERR;
+    LRESULT caret_track;
+    LRESULT caret_row = LB_ERR;
+    LRESULT top;
+    if (state == NULL || state->track_listbox == NULL || state->track_drag_active ||
+        state->track_name_edit != NULL) return;
+    lock_state(state);
+    tracks = state->tracks;
+    if (!state->track_scan_enabled) ZeroMemory(&tracks, sizeof(tracks));
+    selected = state->track_selection;
+    unlock_state(state);
+    if (state->track_list_used == tracks.used_tracks && state->track_list_driver == tracks.driver_type) return;
+    state->track_list_used = tracks.used_tracks;
+    state->track_list_driver = tracks.driver_type;
+    anchor = SendMessageA(state->track_listbox, LB_GETANCHORINDEX, 0, 0);
+    anchor_track = anchor != LB_ERR ?
+        SendMessageA(state->track_listbox, LB_GETITEMDATA, (WPARAM)anchor, 0) : LB_ERR;
+    anchor = SendMessageA(state->track_listbox, LB_GETCARETINDEX, 0, 0);
+    caret_track = anchor != LB_ERR ?
+        SendMessageA(state->track_listbox, LB_GETITEMDATA, (WPARAM)anchor, 0) : LB_ERR;
+    top = SendMessageA(state->track_listbox, LB_GETTOPINDEX, 0, 0);
+    SendMessageA(state->track_listbox, WM_SETREDRAW, FALSE, 0);
+    SendMessageA(state->track_listbox, LB_RESETCONTENT, 0, 0);
+    for (track = 0; track < 32u; ++track) {
+        wchar_t text[TRACK_NAME_MAX_CHARS + 16u];
+        LRESULT row;
+        if (!(tracks.used_tracks & (1u << track))) continue;
+        swprintf(text, sizeof(text) / sizeof(text[0]), L"Track %02u  %ls", track + 1u,
+            state->track_names[track]);
+        row = SendMessageW(state->track_listbox, LB_ADDSTRING, 0, (LPARAM)text);
+        if (row != LB_ERR && row != LB_ERRSPACE) {
+            SendMessageA(state->track_listbox, LB_SETITEMDATA, (WPARAM)row, (LPARAM)track);
+            SendMessageA(state->track_listbox, LB_SETSEL, (selected & (1u << track)) != 0, (LPARAM)row);
+            if (anchor_track == (LRESULT)track) anchor_row = row;
+            if (caret_track == (LRESULT)track) caret_row = row;
+        }
+    }
+    if (caret_row != LB_ERR)
+        SendMessageA(state->track_listbox, LB_SETCARETINDEX, (WPARAM)caret_row, FALSE);
+    if (anchor_row != LB_ERR)
+        SendMessageA(state->track_listbox, LB_SETANCHORINDEX, (WPARAM)anchor_row, 0);
+    if (top != LB_ERR) SendMessageA(state->track_listbox, LB_SETTOPINDEX, (WPARAM)top, 0);
+    SendMessageA(state->track_listbox, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(state->track_listbox, NULL, TRUE);
+}
+
+static void finish_track_name_edit(PlayerState *state, int commit)
+{
+    HWND edit;
+    if (state == NULL || state->track_name_edit == NULL) return;
+    edit = state->track_name_edit;
+    if (commit && state->track_name_edit_track < 32u) {
+        GetWindowTextW(edit, state->track_names[state->track_name_edit_track],
+            TRACK_NAME_MAX_CHARS + 1u);
+    }
+    state->track_name_edit = NULL;
+    state->track_name_ime_composing = 0;
+    DestroyWindow(edit);
+    state->track_name_edit_proc = NULL;
+    state->track_list_used = 0xffffffffu;
+    refresh_track_window(state);
+}
+
+static LRESULT CALLBACK track_name_edit_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    PlayerState *state = (PlayerState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    WNDPROC original = state != NULL ? state->track_name_edit_proc : NULL;
+    if (state != NULL) {
+        if (msg == WM_IME_STARTCOMPOSITION) state->track_name_ime_composing = 1;
+        if (msg == WM_IME_ENDCOMPOSITION) state->track_name_ime_composing = 0;
+        if (msg == WM_KEYDOWN && !state->track_name_ime_composing &&
+            (wparam == VK_RETURN || wparam == VK_ESCAPE)) {
+            finish_track_name_edit(state, wparam == VK_RETURN);
+            SetFocus(state->track_listbox);
+            return 0;
+        }
+        if (msg == WM_KILLFOCUS) {
+            finish_track_name_edit(state, 1);
+            return 0;
+        }
+    }
+    return original != NULL ? CallWindowProcW(original, hwnd, msg, wparam, lparam) :
+        DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+static void rename_track_at_caret(PlayerState *state)
+{
+    HWND listbox = state->track_listbox;
+    LRESULT row, track;
+    RECT rect, client;
+    wchar_t prefix[16];
+    SIZE size = {0, 0};
+    HDC dc;
+    HFONT font, old_font = NULL;
+    MSG msg;
+    if (!state->track_scan_enabled || listbox == NULL || state->track_name_edit != NULL) return;
+    SendMessageA(listbox, WM_CANCELMODE, 0, 0);
+    row = SendMessageA(listbox, LB_GETCARETINDEX, 0, 0);
+    track = SendMessageA(listbox, LB_GETITEMDATA, (WPARAM)row, 0);
+    if (row == LB_ERR || track < 0 || track >= 32 ||
+        SendMessageA(listbox, LB_GETITEMRECT, (WPARAM)row, (LPARAM)&rect) == LB_ERR) return;
+    GetClientRect(listbox, &client);
+    if (rect.top < 0 || rect.bottom > client.bottom) {
+        SendMessageA(listbox, LB_SETTOPINDEX, (WPARAM)row, 0);
+        SendMessageA(listbox, LB_GETITEMRECT, (WPARAM)row, (LPARAM)&rect);
+    }
+    swprintf(prefix, sizeof(prefix) / sizeof(prefix[0]), L"Track %02u  ", (unsigned)track + 1u);
+    dc = GetDC(listbox);
+    if (dc == NULL) return;
+    font = (HFONT)SendMessageA(listbox, WM_GETFONT, 0, 0);
+    if (font != NULL) old_font = (HFONT)SelectObject(dc, font);
+    GetTextExtentPoint32W(dc, prefix, (int)wcslen(prefix), &size);
+    if (old_font != NULL) SelectObject(dc, old_font);
+    ReleaseDC(listbox, dc);
+    rect.left += size.cx;
+    MapWindowPoints(listbox, state->track_hwnd, (POINT *)&rect, 2);
+    state->track_name_edit_track = (unsigned)track;
+    state->track_name_edit = CreateWindowExW(0, L"EDIT", state->track_names[track],
+        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, rect.left, rect.top,
+        rect.right - rect.left, rect.bottom - rect.top, state->track_hwnd,
+        NULL, GetModuleHandleW(NULL), NULL);
+    if (state->track_name_edit == NULL) return;
+    SetWindowLongPtrW(state->track_name_edit, GWLP_USERDATA, (LONG_PTR)state);
+    state->track_name_edit_proc = (WNDPROC)SetWindowLongPtrW(state->track_name_edit,
+        GWLP_WNDPROC, (LONG_PTR)track_name_edit_wnd_proc);
+    SendMessageW(state->track_name_edit, WM_SETFONT, (WPARAM)font, TRUE);
+    SendMessageW(state->track_name_edit, EM_LIMITTEXT, TRACK_NAME_MAX_CHARS, 0);
+    SendMessageW(state->track_name_edit, EM_SETSEL, 0, -1);
+    SetFocus(state->track_name_edit);
+    /* Keep Unicode text and edit keys local while playback and paint messages
+       continue normally, without routing text through the player hotkeys. */
+    while (state->track_name_edit != NULL) {
+        int result = GetMessageW(&msg, NULL, 0, 0);
+        if (result <= 0) {
+            finish_track_name_edit(state, 0);
+            if (result == 0) PostQuitMessage((int)msg.wParam);
+            break;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static LRESULT CALLBACK track_listbox_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    PlayerState *state = (PlayerState *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (state == NULL) return DefWindowProcW(hwnd, msg, wparam, lparam);
+    if (msg == WM_KEYDOWN && wparam == VK_F2) {
+        if ((lparam & (1L << 30)) == 0) rename_track_at_caret(state);
+        return 0;
+    }
+    if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+        LRESULT hit = SendMessageA(hwnd, LB_ITEMFROMPOINT, 0, lparam);
+        int count = (int)SendMessageA(hwnd, LB_GETCOUNT, 0, 0);
+        int row = LOWORD(hit);
+        if (!HIWORD(hit) && row < count && count <= 32) {
+            int additive = (wparam & MK_CONTROL) != 0;
+            int range = (wparam & MK_SHIFT) != 0;
+            int anchor = (int)SendMessageA(hwnd, LB_GETANCHORINDEX, 0, 0);
+            int selected = SendMessageA(hwnd, LB_GETSEL, (WPARAM)row, 0) > 0;
+            int i, first, last;
+            if (!range || anchor < 0 || anchor >= count) anchor = row;
+            SetFocus(hwnd);
+            ZeroMemory(state->track_drag_base, sizeof(state->track_drag_base));
+            for (i = 0; additive && i < count; ++i)
+                state->track_drag_base[i] = SendMessageA(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0;
+            state->track_drag_active = 1;
+            state->track_drag_anchor = anchor;
+            state->track_drag_last = row;
+            state->track_drag_value = !range && additive && selected ? 0 : 1;
+            first = anchor < row ? anchor : row;
+            last = anchor > row ? anchor : row;
+            for (i = 0; i < count; ++i) {
+                int value = i >= first && i <= last ? state->track_drag_value : state->track_drag_base[i];
+                SendMessageA(hwnd, LB_SETSEL, value, (LPARAM)i);
+            }
+            SendMessageA(hwnd, LB_SETANCHORINDEX, (WPARAM)anchor, 0);
+            SendMessageA(hwnd, LB_SETCARETINDEX, (WPARAM)row, FALSE);
+            SetCapture(hwnd);
+            SetTimer(hwnd, 1, 50, NULL);
+            apply_track_selection(state);
+            return 0;
+        }
+    }
+    if ((msg == WM_MOUSEMOVE || msg == WM_TIMER) && state->track_drag_active) {
+        POINT point;
+        RECT client;
+        LRESULT hit;
+        int row, first, last, count, i;
+        if (msg == WM_TIMER) {
+            GetCursorPos(&point);
+            ScreenToClient(hwnd, &point);
+        } else {
+            point.x = GET_X_LPARAM(lparam);
+            point.y = GET_Y_LPARAM(lparam);
+        }
+        count = (int)SendMessageA(hwnd, LB_GETCOUNT, 0, 0);
+        GetClientRect(hwnd, &client);
+        if (msg == WM_TIMER && (point.y < 0 || point.y >= client.bottom)) {
+            int top = (int)SendMessageA(hwnd, LB_GETTOPINDEX, 0, 0);
+            if (point.y < 0 && top > 0) --top;
+            else if (point.y >= client.bottom && top + 1 < count) ++top;
+            SendMessageA(hwnd, LB_SETTOPINDEX, (WPARAM)top, 0);
+        }
+        hit = SendMessageA(hwnd, LB_ITEMFROMPOINT, 0, MAKELPARAM(point.x, point.y));
+        row = LOWORD(hit);
+        if (count <= 0 || count > 32) return 0;
+        if (row >= count) row = count - 1;
+        first = state->track_drag_anchor < row ? state->track_drag_anchor : row;
+        last = state->track_drag_anchor > row ? state->track_drag_anchor : row;
+        for (i = 0; i < count; ++i) {
+            int selected = i >= first && i <= last ? state->track_drag_value : state->track_drag_base[i];
+            if ((SendMessageA(hwnd, LB_GETSEL, (WPARAM)i, 0) > 0) != selected)
+                SendMessageA(hwnd, LB_SETSEL, selected, (LPARAM)i);
+        }
+        SendMessageA(hwnd, LB_SETANCHORINDEX, (WPARAM)state->track_drag_anchor, 0);
+        if (row != state->track_drag_last) {
+            state->track_drag_last = row;
+            SendMessageA(hwnd, LB_SETCARETINDEX, (WPARAM)row, FALSE);
+            apply_track_selection(state);
+        }
+        return 0;
+    }
+    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) {
+        int was_dragging = state->track_drag_active;
+        state->track_drag_active = 0;
+        KillTimer(hwnd, 1);
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (was_dragging) { apply_track_selection(state); refresh_track_window(state); }
+        if (msg == WM_LBUTTONUP) return 0;
+    }
+    if (msg == WM_RBUTTONDOWN) {
+        LRESULT hit = SendMessageA(hwnd, LB_ITEMFROMPOINT, 0, lparam);
+        if (HIWORD(hit) || SendMessageA(hwnd, LB_GETCOUNT, 0, 0) <= 0) {
+            reset_track_selection(state);
+            return 0;
+        }
+    }
+    if (msg == WM_KEYDOWN && (wparam == VK_LEFT || wparam == VK_RIGHT)) return 0;
+    return CallWindowProcW(state->track_listbox_proc, hwnd, msg, wparam, lparam);
+}
+
+static void layout_track_window(HWND hwnd, PlayerState *state)
+{
+    RECT rect;
+    int width, height;
+    if (state == NULL) return;
+    finish_track_name_edit(state, 1);
+    GetClientRect(hwnd, &rect);
+    width = rect.right;
+    height = rect.bottom;
+    SetWindowPos(state->track_listbox, NULL, 6, 6, width - 12, height - 42, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(hwnd, IDC_TRACK_RESET), NULL, 6, height - 30, 64, 24, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(hwnd, IDC_TRACK_TOPMOST), NULL, 78, height - 30, 130, 24, SWP_NOZORDER);
+    SetWindowPos(GetDlgItem(hwnd, IDC_TRACK_HIDE), NULL, width - 70, height - 30, 64, 24, SWP_NOZORDER);
+}
+
+static LRESULT CALLBACK track_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    PlayerState *state = (PlayerState *)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTA *create = (CREATESTRUCTA *)lparam;
+        state = (PlayerState *)create->lpCreateParams;
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, (LONG_PTR)state);
+        state->track_hwnd = hwnd;
+        state->track_list_used = 0xffffffffu;
+        state->track_list_driver = -1;
+        state->track_listbox = CreateWindowW(L"LISTBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_BORDER | LBS_NOTIFY | LBS_EXTENDEDSEL | LBS_NOINTEGRALHEIGHT,
+            6, 6, 300, 300, hwnd, (HMENU)(UINT_PTR)IDC_TRACK_LIST, NULL, NULL);
+        SetWindowLongPtrW(state->track_listbox, GWLP_USERDATA, (LONG_PTR)state);
+        state->track_listbox_proc = (WNDPROC)SetWindowLongPtrW(state->track_listbox, GWLP_WNDPROC,
+            (LONG_PTR)track_listbox_wnd_proc);
+        CreateWindowA("BUTTON", "Reset", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            6, 312, 64, 24, hwnd, (HMENU)(UINT_PTR)IDC_TRACK_RESET, NULL, NULL);
+        CreateWindowA("BUTTON", "Always on top", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            78, 312, 130, 24, hwnd, (HMENU)(UINT_PTR)IDC_TRACK_TOPMOST, NULL, NULL);
+        CreateWindowA("BUTTON", "Hide", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            230, 312, 64, 24, hwnd, (HMENU)(UINT_PTR)IDC_TRACK_HIDE, NULL, NULL);
+        Button_SetCheck(GetDlgItem(hwnd, IDC_TRACK_TOPMOST), state->track_topmost ? BST_CHECKED : BST_UNCHECKED);
+        apply_timbre_topmost(hwnd, state->track_topmost);
+        apply_window_theme(hwnd, state);
+        apply_ui_font_to_window(hwnd, state->ui_font);
+        layout_track_window(hwnd, state);
+        refresh_track_window(state);
+        SetTimer(hwnd, 1, 100, NULL);
+        return 0;
+    }
+    case WM_TIMER:
+        refresh_track_window(state);
+        return 0;
+    case WM_SIZE:
+        layout_track_window(hwnd, state);
+        return 0;
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.x = 320;
+        ((MINMAXINFO *)lparam)->ptMinTrackSize.y = 180;
+        return 0;
+    case WM_DRAWITEM:
+        if (draw_owner_button(lparam, state)) return TRUE;
+        break;
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        LRESULT result = themed_dialog_control_color(wparam, state);
+        if (result) return result;
+        break;
+    }
+    case WM_ERASEBKGND: {
+        RECT rect;
+        GetClientRect(hwnd, &rect);
+        fill_player_background((HDC)wparam, &rect, state);
+        return 1;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wparam) == IDC_TRACK_LIST && HIWORD(wparam) == LBN_SELCHANGE) {
+            apply_track_selection(state);
+            return 0;
+        }
+        if (LOWORD(wparam) == IDC_TRACK_RESET && HIWORD(wparam) == BN_CLICKED) {
+            reset_track_selection(state);
+            return 0;
+        }
+        if (LOWORD(wparam) == IDC_TRACK_TOPMOST && HIWORD(wparam) == BN_CLICKED) {
+            state->track_topmost = Button_GetCheck(GetDlgItem(hwnd, IDC_TRACK_TOPMOST)) == BST_CHECKED;
+            apply_timbre_topmost(hwnd, state->track_topmost);
+            save_display_settings(state);
+            return 0;
+        }
+        if (LOWORD(wparam) == IDC_TRACK_HIDE && HIWORD(wparam) == BN_CLICKED) {
+            save_track_window_bounds(hwnd);
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        save_track_window_bounds(hwnd);
+        set_track_scan_mode(state, 0);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        finish_track_name_edit(state, 0);
+        save_track_window_bounds(hwnd);
+        state->track_hwnd = state->track_listbox = NULL;
+        state->track_listbox_proc = NULL;
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcA(hwnd, msg, wparam, lparam);
+}
+
+static void show_track_window(PlayerState *state)
+{
+    if (state == NULL) return;
+    if (state->track_hwnd == NULL) {
+        char path[MAX_PATH];
+        int x, y, width, height;
+        get_player_ini_path(path, sizeof(path));
+        x = GetPrivateProfileIntA("TrackWindow", "X", CW_USEDEFAULT, path);
+        y = GetPrivateProfileIntA("TrackWindow", "Y", CW_USEDEFAULT, path);
+        width = GetPrivateProfileIntA("TrackWindow", "Width", 340, path);
+        height = GetPrivateProfileIntA("TrackWindow", "Height", 380, path);
+        if (width < 320) width = 320;
+        if (height < 180) height = 180;
+        state->track_hwnd = CreateWindowExA(WS_EX_APPWINDOW, "PsfSpuTrackWindow", "Tracks",
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height,
+            NULL, NULL, GetModuleHandleA(NULL), state);
+    }
+    if (state->track_hwnd != NULL) {
+        apply_timbre_topmost(state->track_hwnd, state->track_topmost);
+        refresh_track_window(state);
+        ShowWindow(state->track_hwnd, SW_SHOW);
+        SetForegroundWindow(state->track_hwnd);
+        SetFocus(state->track_listbox);
+    }
+}
+
+static void set_track_scan_mode(PlayerState *state, int enabled)
+{
+    if (state == NULL) return;
+    if (!enabled) finish_track_name_edit(state, 1);
+    if (!enabled && state->track_listbox != NULL)
+        SendMessageA(state->track_listbox, WM_CANCELMODE, 0, 0);
+    lock_state(state);
+    state->track_scan_enabled = enabled ? 1 : 0;
+    state->track_selection = 0;
+    ZeroMemory(&state->tracks, sizeof(state->tracks));
+    state->track_list_used = 0xffffffffu;
+    state->display_render_source = 0;
+    state->paint_frame_initialized = 0;
+    unlock_state(state);
+    psf1_track_scan_configure(enabled && state->psf_version == 0x01u &&
+        !state->stream_audio_mode && !is_spu_log_path(state->input_path), 0);
+    save_display_settings(state);
+    update_settings_menu_check(state->hwnd, state);
+    if (enabled) show_track_window(state);
+    else if (state->track_hwnd != NULL) {
+        refresh_track_window(state);
+        save_track_window_bounds(state->track_hwnd);
+        ShowWindow(state->track_hwnd, SW_HIDE);
+    }
+    InvalidateRect(state->hwnd, NULL, FALSE);
 }
 
 static void playlist_add_folder_dialog(HWND hwnd, PlayerState *state)
@@ -17723,6 +18224,7 @@ static void start_playback_at(HWND hwnd, PlayerState *state, const char *path, u
     snprintf(previous_path, sizeof(previous_path), "%s", state->input_path);
     unlock_state(state);
     path_changed = (open_path[0] != '\0' && lstrcmpiA(previous_path, open_path) != 0);
+    if (path_changed) finish_track_name_edit(state, 0);
     stream_audio = is_stream_audio_path(path);
     playback_from_playlist = state != NULL && state->playlist_play_in_progress;
     read_psf_timing_samples(
@@ -17774,6 +18276,10 @@ static void start_playback_at(HWND hwnd, PlayerState *state, const char *path, u
         reset_timbre_solo_locked(state);
         preview_free_samples_locked(state);
         reset_timbre_list_locked(state);
+        state->track_selection = 0u;
+        ZeroMemory(state->track_names, sizeof(state->track_names));
+        state->track_list_used = 0xffffffffu;
+        ZeroMemory(&state->tracks, sizeof(state->tracks));
         ZeroMemory(state->psf1_voice_timbre_key, sizeof(state->psf1_voice_timbre_key));
         ZeroMemory(state->psf2_voice_timbre_key, sizeof(state->psf2_voice_timbre_key));
         ZeroMemory(state->psf1_tuning_cache, sizeof(state->psf1_tuning_cache));
@@ -17802,6 +18308,11 @@ static void start_playback_at(HWND hwnd, PlayerState *state, const char *path, u
     if (stream_audio && state->timbre_hwnd != NULL) {
         ShowWindow(state->timbre_hwnd, SW_HIDE);
     }
+    psf1_track_scan_configure(state->track_scan_enabled && state->psf_version == 0x01u &&
+        !stream_audio && !is_spu_log_path(path), state->track_selection);
+    if (state->track_scan_enabled && state->psf_version == 0x01u && !stream_audio &&
+        !is_spu_log_path(path) && state->track_hwnd == NULL) show_track_window(state);
+    refresh_track_window(state);
     read_psf_title_tags(path, game, sizeof(game), title, sizeof(title));
     state->suppress_ps1_music_header =
         state->psf_version == 0x01u && is_ff1_game_tag(game);
@@ -19181,7 +19692,15 @@ static void paint_core_panel(
             unsigned denominator = akao->beat_denominator != 0u ?
                 akao->beat_denominator :
                 (akao->ticks_per_beat != 0 ? 192u / akao->ticks_per_beat : 0u);
-            if (akao->driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ) {
+            if (akao->driver_type == PSF1_MUSIC_DRIVER_HEARTBEAT_SEQQ) {
+                snprintf(line, sizeof(line),
+                    "active:%02d/24  ADSR:%02d/%02d/%02d/%02d  rv:0x%04X/0x%04X nclk:%5uHz tempo:0x%06lX(%7.3f) %2u/%2u beat:%-2u",
+                    active_count, attack_count, decay_count, sustain_count, release_count,
+                    core_state->reverb_l, core_state->reverb_r, noise_hz,
+                    (unsigned long)akao->tempo,
+                    psf1_tempo_bpm(akao->tempo, akao->early_format, akao->driver_type),
+                    akao->beats_per_measure, denominator, (unsigned)akao->current_beat + 1u);
+            } else if (akao->driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ) {
                 snprintf(line, sizeof(line),
                     "active:%02d/24  ADSR:%02d/%02d/%02d/%02d  rv:0x%04X/0x%04X nclk:%5uHz tempo:0x%06lX(%7.3f) %2u/%2u beat:%-2u bar:%-4u",
                     active_count,
@@ -19787,6 +20306,20 @@ static void paint_player(HWND hwnd, HDC hdc, PlayerState *state, int gauges_only
         ZeroMemory(release_events, sizeof(release_events));
     }
     effective_voice_mute_masks_locked(state, &live, &voice_mute_mask[0], &voice_mute_mask[1]);
+    if (psf_version == 0x01u && state->track_scan_enabled && state->track_selection) {
+        const Psf1TrackScanState *tracks = use_audible_display ?
+            &state->audible_display_snapshot.tracks : &state->tracks;
+        unsigned voice;
+        /* Voice ownership can be ready before full sequence detection. */
+        if (!tracks->used_tracks ||
+            (state->track_selection & tracks->used_tracks) != tracks->used_tracks) {
+            for (voice = 0; voice < 24u; ++voice) {
+                unsigned tag = tracks->voice_tracks[voice];
+                if (!tag || tag > 32u || !(state->track_selection & (1u << (tag - 1u))))
+                    voice_mute_mask[0] |= 1u << voice;
+            }
+        }
+    }
     if (psf_version == 0x02u) {
         unsigned solo_core;
         int sample_solo = state->timbre_solo_enabled && state->timbre_solo_key_count > 0;
@@ -20478,7 +21011,15 @@ static void format_core_header_line(
             akao->beat_denominator :
             (akao->ticks_per_beat != 0 ? 192u / akao->ticks_per_beat : 0u);
 
-        if (akao->driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ) {
+        if (akao->driver_type == PSF1_MUSIC_DRIVER_HEARTBEAT_SEQQ) {
+            snprintf(line, line_size,
+                "active:%02d/24  ADSR:%02d/%02d/%02d/%02d  rv:0x%04X/0x%04X nclk:%5uHz tempo:0x%06lX(%7.3f) %u/%u beat:%-2u",
+                active_count, attack_count, decay_count, sustain_count, release_count,
+                core_state->reverb_l, core_state->reverb_r, noise_hz,
+                (unsigned long)akao->tempo,
+                psf1_tempo_bpm(akao->tempo, akao->early_format, akao->driver_type),
+                akao->beats_per_measure, denominator, (unsigned)akao->current_beat + 1u);
+        } else if (akao->driver_type == PSF1_MUSIC_DRIVER_SONY_SEQ) {
             snprintf(line, line_size,
                 "active:%02d/24  ADSR:%02d/%02d/%02d/%02d  rv:0x%04X/0x%04X nclk:%5uHz tempo:0x%06lX(%7.3f) %u/%u beat:%-2u bar:%-4u",
                 active_count,
@@ -20791,6 +21332,7 @@ static LRESULT CALLBACK player_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         append_darkable_menu_item(settings_menu, IDM_TAG_FADE_ENABLED, "Fade at tag time");
         append_darkable_menu_separator(settings_menu);
         append_darkable_menu_item(settings_menu, IDM_TIMBRE_SCAN, "Samples Scan");
+        append_darkable_menu_item(settings_menu, IDM_TRACK_SCAN, "Track Scan");
         append_darkable_menu_item(settings_menu, IDM_DEBUG_EDIT_CONTROLS, "Debug");
         append_darkable_menu_item(settings_menu, IDM_FRAME_ADVANCE, "Frame Advance");
         append_darkable_menu_separator(settings_menu);
@@ -21186,6 +21728,10 @@ static LRESULT CALLBACK player_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         }
         if (state != NULL && LOWORD(wparam) == IDM_TIMBRE_SCAN) {
             toggle_timbre_scan_mode(hwnd, state);
+            return 0;
+        }
+        if (state != NULL && LOWORD(wparam) == IDM_TRACK_SCAN) {
+            set_track_scan_mode(state, !state->track_scan_enabled);
             return 0;
         }
         if (state != NULL && LOWORD(wparam) == IDM_KEYBOARD_VALUES) {
@@ -21876,6 +22422,7 @@ static LRESULT CALLBACK player_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
             cancel_direct_start_retry(hwnd, state);
             save_window_bounds(hwnd, state);
             stop_playback(state);
+            if (state->track_hwnd != NULL) DestroyWindow(state->track_hwnd);
             if (state->playlist_hwnd != NULL) {
                 DestroyWindow(state->playlist_hwnd);
                 state->playlist_hwnd = NULL;
@@ -21901,6 +22448,7 @@ static LRESULT CALLBACK player_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPAR
         if (state != NULL) {
             stop_playback(state);
             destroy_player_paint_resources(state);
+            if (state->track_hwnd != NULL) DestroyWindow(state->track_hwnd);
             if (state->playlist_hwnd != NULL) {
                 DestroyWindow(state->playlist_hwnd);
                 state->playlist_hwnd = NULL;
@@ -22042,6 +22590,12 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev_instance, LPSTR cmd_line, 
         player_log("RegisterClass timbre failed error=%lu", (unsigned long)GetLastError());
     }
 
+    wc.lpfnWndProc = track_wnd_proc;
+    wc.lpszClassName = "PsfSpuTrackWindow";
+    if (!RegisterClassA(&wc)) {
+        player_log("RegisterClass tracks failed error=%lu", (unsigned long)GetLastError());
+    }
+
     wc.lpfnWndProc = preview_keyboard_wnd_proc;
     wc.lpszClassName = "PsfSpuPreviewKeyboardWindow";
     wc.hIcon = LoadIconA(instance, MAKEINTRESOURCEA(IDI_APP_ICON));
@@ -22086,6 +22640,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev_instance, LPSTR cmd_line, 
     if (state.timbre_scan_enabled) {
         show_timbre_window(hwnd, &state);
     }
+    psf1_track_scan_configure(state.track_scan_enabled && state.psf_version == 0x01u, 0);
+    if (state.track_scan_enabled && state.psf_version == 0x01u) show_track_window(&state);
 
     if (cmd_line != NULL && cmd_line[0] != '\0') {
         char path[MAX_PATH];
@@ -22183,6 +22739,21 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev_instance, LPSTR cmd_line, 
                 WM_KEYDOWN,
                 msg.wParam,
                 msg.lParam);
+            continue;
+        }
+        if (state.track_hwnd != NULL &&
+            (msg.hwnd == state.track_hwnd || IsChild(state.track_hwnd, msg.hwnd)) &&
+            (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP) &&
+            (msg.wParam == VK_UP || msg.wParam == VK_DOWN ||
+             msg.wParam == VK_LEFT || msg.wParam == VK_RIGHT)) {
+            if (msg.message == WM_KEYDOWN && (msg.wParam == VK_UP || msg.wParam == VK_DOWN) &&
+                msg.hwnd != state.track_listbox) {
+                SetFocus(state.track_listbox);
+                SendMessageA(state.track_listbox, msg.message, msg.wParam, msg.lParam);
+            } else {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
             continue;
         }
         if (state.preview_hwnd != NULL && state.timbre_listbox != NULL &&

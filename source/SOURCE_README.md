@@ -1,10 +1,11 @@
 # PSF SPU Player Production Source
 
-This folder contains the source required to build PSF SPU Player Ver 1.65.
+This folder contains the source required to build PSF SPU Player Ver 1.66.
 
 Included:
 
 - Windows player UI and resources
+- Track Scan for supported PS1 sequence drivers
 - PSF/miniPSF/PSF2/miniPSF2, SPU, XA/STR, VAG, and ADS/SS2 playback integration
 - SPU/SPU2 state and logging code used by the player
 - Required public headers
@@ -40,4 +41,4 @@ When the MinGW32 libarchive runtime is installed, the build also creates an
 `archive` folder beside the executable. Keep it there to open ZIP, 7Z, RAR,
 LHA, and LZH archives without requiring a separate 7-Zip installation.
 
-See `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `../licenses/` for license terms.
+See `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `licenses/` for license terms.

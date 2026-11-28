@@ -249,11 +249,12 @@ static int audacious_sony_seq_table_valid(uint32_t table_address)
     initial_pointer = audacious_psx_ram_u32(table_address + 4u);
     repeat_pointer = audacious_psx_ram_u32(table_address + 8u);
     base_pointer = audacious_psx_ram_u32(table_address + 12u);
+    /* NRPN loop commands move the repeat pointer away from the initial pointer. */
     if (!audacious_psx_pointer_offset(sequence_pointer, &sequence_offset) ||
         !audacious_psx_pointer_offset(initial_pointer, nullptr) ||
         !audacious_psx_pointer_offset(repeat_pointer, nullptr) ||
         !audacious_psx_pointer_offset(base_pointer, nullptr) ||
-        initial_pointer != repeat_pointer || repeat_pointer != base_pointer) {
+        initial_pointer != base_pointer) {
         return 0;
     }
     if (ram[table_address + 0x14u] > 1u ||
@@ -384,7 +385,7 @@ static void audacious_sony_seq_scan(AudaciousPsf2Core *core)
     if (audacious_sony_seq_find_table(monitor)) {
         audacious_sony_seq_apply_table(monitor);
     }
-    if (!monitor->valid) {
+    if (!monitor->table_valid) {
         monitor->table_scan_attempts = 1u;
         monitor->next_table_scan_sample = core->sample_rate / 4u;
     }
@@ -398,7 +399,7 @@ static void audacious_sony_seq_rescan_table(AudaciousPsf2Core *core)
         return;
     }
     monitor = &core->sony_seq;
-    if (monitor->valid ||
+    if (monitor->table_valid ||
         monitor->table_scan_attempts >= AUDACIOUS_SONY_SEQ_TABLE_SCAN_ATTEMPTS ||
         core->sample_pos < monitor->next_table_scan_sample) {
         return;
@@ -408,6 +409,19 @@ static void audacious_sony_seq_rescan_table(AudaciousPsf2Core *core)
     if (audacious_sony_seq_find_table(monitor)) {
         audacious_sony_seq_apply_table(monitor);
     }
+}
+
+static uint32_t audacious_sony_seq_track_address(AudaciousPsf2Core *core)
+{
+    uint32_t offset;
+    audacious_sony_seq_rescan_table(core);
+    const AudaciousSonySeqMonitor *monitor = &core->sony_seq;
+    if (monitor->table_valid && audacious_sony_seq_table_valid(monitor->table_address) &&
+        audacious_psx_pointer_offset(
+            audacious_psx_ram_u32(monitor->table_address + 4u), &offset)) {
+        return offset;
+    }
+    return 0u;
 }
 
 static void audacious_sony_seq_start(AudaciousPsf2Core *core)
@@ -1645,6 +1659,7 @@ extern "C" int psf2log_get_imported_ps1_akao_state(
     if (core == nullptr || core->mode != AUDACIOUS_PSF_MODE_PSF1) {
         return 0;
     }
+    if (psf1_seqq_get_music_state(out_state)) return 1;
     audacious_sony_seq_rescan_table(core);
     if (core->sony_seq.valid) {
         audacious_sony_seq_update(core);
@@ -2557,6 +2572,7 @@ static Psf2CoreBridgeResult audacious_open(
     psf_refresh = -1;
     spu2log_audacious_set_sample_pos(0);
     spu2log_audacious_debug_reset();
+    psf1_track_scan_reset(nullptr);
     spu2log_audacious_set_spu2_write16_callback(audacious_spu2_write16, core);
 
     if (core->mode == AUDACIOUS_PSF_MODE_PSF1) {
@@ -2572,6 +2588,7 @@ static Psf2CoreBridgeResult audacious_open(
         }
         setendless(1);
         audacious_sony_seq_scan(core);
+        psf1_track_scan_poll(0, audacious_sony_seq_track_address(core));
     } else if (core->mode == AUDACIOUS_PSF_MODE_PSF2) {
         setendless2(1);
         if (psf2_start(data, size) != 1) {
@@ -2807,6 +2824,10 @@ static Psf2CoreBridgeResult audacious_render(
     render_start_sample = core->sample_pos;
     g_rendering_core = core;
 
+    if (core->mode == AUDACIOUS_PSF_MODE_PSF1) {
+        psf1_track_scan_poll(core->sample_pos, audacious_sony_seq_track_address(core));
+    }
+
     while (!g_abort_render && core->rendered_frames < render_frames && iterations < max_iterations) {
         uint32_t bounded_iterations = iterations < render_frames ? iterations : render_frames;
         if (core->mode == AUDACIOUS_PSF_MODE_PSF1) {
@@ -2909,6 +2930,7 @@ static void audacious_close(Psf2CoreBridge *bridge)
     }
 
     g_abort_render = 1;
+    psf1_track_scan_reset(nullptr);
     stop_flag = true;
     if (core->mode == AUDACIOUS_PSF_MODE_PSF1) {
         psf_stop();

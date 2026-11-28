@@ -2,6 +2,7 @@
 #define PSF2_PROVIDER_IMPORTED_H
 
 #include "psf2_core_bridge.h"
+#include "psf1_track_scan.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -11,7 +12,8 @@ enum {
     PSF1_MUSIC_DRIVER_NONE = 0,
     PSF1_MUSIC_DRIVER_AKAO_EARLY = 1,
     PSF1_MUSIC_DRIVER_AKAO_LATE = 2,
-    PSF1_MUSIC_DRIVER_SONY_SEQ = 3
+    PSF1_MUSIC_DRIVER_SONY_SEQ = 3,
+    PSF1_MUSIC_DRIVER_HEARTBEAT_SEQQ = 4
 };
 
 typedef struct Psf1AkaoPlaybackState {
@@ -26,6 +28,8 @@ typedef struct Psf1AkaoPlaybackState {
     uint8_t early_format;
     uint8_t driver_type;
 } Psf1AkaoPlaybackState;
+
+int psf1_seqq_get_music_state(Psf1AkaoPlaybackState *out_state);
 
 const Psf2CoreProvider *psf2log_get_imported_provider(void);
 void psf2log_set_imported_tempo_percent(int tempo_percent);

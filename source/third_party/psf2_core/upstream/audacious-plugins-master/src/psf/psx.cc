@@ -10,6 +10,8 @@
  * There is a stall circuit for load delays, but
  * it doesn't work if the load occurs in a branch
  * delay slot.
+ * Modified by brr890 for PSF SPU Player on 2026-11-14:
+ * optional read-only sequence-track provenance hook.
  *
  */
 
@@ -18,6 +20,7 @@
 #include "ao.h"
 #include "cpuintrf.h"
 #include "psx.h"
+#include "psf1_track_scan.h"
 #include "spu2log_audacious_hooks.h"
 
 #define EXC_INT ( 0 )
@@ -416,6 +419,9 @@ int mips_execute( int cycles )
 //		psx_hw_runcounters();
 
 		mipscpu.op = cpu_readop32( mipscpu.pc );
+
+		if (psf1_track_scan_active || psf1_seqq_observer_active)
+			psf1_track_scan_instruction(mipscpu.op, mipscpu.r, mipscpu.delayr);
 
 #if 0
 		while (mipscpu.prevpc == mipscpu.pc)

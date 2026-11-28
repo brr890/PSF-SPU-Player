@@ -40,6 +40,7 @@
 #include "peops/spu.h"
 
 #include "corlett.h"
+#include "psf1_track_scan.h"
 
 #define DEBUG_LOADER	(0)
 
@@ -340,6 +341,10 @@ int32_t psf_start(uint8_t *buffer, uint32_t length)
 	initialGP = GP;
 	initialSP = SP;
 
+	/* The first notes can be configured by this bootstrap execution. Begin
+	 * provenance tracking before it, not after those register writes. */
+	psf1_track_scan_reset((const uint8_t *)psx_ram);
+	psf1_track_scan_poll(0, 0);
 	mips_execute(5000);
 
 	return AO_SUCCESS;

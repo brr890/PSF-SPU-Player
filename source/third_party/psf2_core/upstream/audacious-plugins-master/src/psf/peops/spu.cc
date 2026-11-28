@@ -85,6 +85,7 @@
 #include "../peops/spu.h"
 #include "spu2log.h"
 #include "spu2log_audacious_hooks.h"
+#include "psf1_track_scan.h"
 #include <atomic>
 
 // Enable experimental silence skipping
@@ -634,6 +635,7 @@ static inline void StartSound(int ch)
  psf2log_ps1_timbre_keyed_flags[ch]=timbre_flags;
  psf2log_ps1_timbre_allowed_latched[ch]=timbre_allowed?1u:0u;
  psf2log_ps1_timbre_gain[ch]=timbre_allowed?4096:0;
+ psf1_track_scan_key_on((unsigned)ch);
 
  s_chan[ch].pCurr=s_chan[ch].pStart;                   // set sample start
 
@@ -929,6 +931,12 @@ int SPUasync(u32 cycles, void (*update)(const void *, int))
 	   tmpr=(tmpr*mute_gain)>>12;
 	   tmpl=(tmpl*timbre_gain)>>12;
 	   tmpr=(tmpr*timbre_gain)>>12;
+	   if(psf1_track_scan_filter_active)
+	   {
+	    int track_gain=psf1_track_scan_voice_gain((unsigned)ch);
+	    tmpl=(tmpl*track_gain)>>12;
+	    tmpr=(tmpr*track_gain)>>12;
+	   }
 	   if(psf2log_ps1_main_enabled)
 	   {
 	    sl+=tmpl;
